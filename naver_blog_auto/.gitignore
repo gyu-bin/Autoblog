@@ -1,0 +1,15 @@
+.env
+__pycache__/
+*.pyc
+.DS_Store
+.pytest_cache/
+.venv/
+venv/
+env/
+settings.json
+output/
+logs/
+*.log
+web_api/.chrome_profile_naver/
+web_api/naver_auth_state.json
+web_api/uploads/

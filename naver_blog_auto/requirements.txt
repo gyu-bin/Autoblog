@@ -1,0 +1,13 @@
+selenium
+webdriver-manager
+pyperclip
+pyautogui
+openpyxl
+google-generativeai
+anthropic
+openai
+python-dotenv
+requests
+feedparser
+tkinter-tooltip
+Pillow

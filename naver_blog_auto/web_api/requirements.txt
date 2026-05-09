@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+python-multipart
+python-dotenv
+requests
+feedparser
+openpyxl
+google-generativeai
+anthropic
+openai
+playwright
+pytesseract
+Pillow
