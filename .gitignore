@@ -1,0 +1,4 @@
+# Repo root (AutoBlog)
+.venv/
+.env
+.DS_Store
