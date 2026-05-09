@@ -112,6 +112,13 @@ function App() {
   const [storeSuccessMode, setStoreSuccessMode] = useState<boolean>(true)
   const [storeShots, setStoreShots] = useState<string[]>([])
 
+  // === 두 상품 비교 모드 ===
+  const [storeCompareMode, setStoreCompareMode] = useState<boolean>(false)
+  const [storeUrlB, setStoreUrlB] = useState<string>('')
+  const [storeCompareItems, setStoreCompareItems] = useState<
+    Array<{ label: string; url: string; meta: any; screenshots: string[] }>
+  >([])
+
   const [viewerOpen, setViewerOpen] = useState<boolean>(false)
   const [viewerItems, setViewerItems] = useState<string[]>([])
   const [viewerIndex, setViewerIndex] = useState<number>(0)
@@ -294,7 +301,66 @@ function App() {
     setStoreMd('')
     setStoreMeta(null)
     setStoreShots([])
+    setStoreCompareItems([])
     setStatus('생성 결과를 지웠습니다.')
+  }
+
+  async function compareStores() {
+    if (!storeUrl.trim() || !storeUrlB.trim()) {
+      return setStatus('상품 A, 상품 B 두 개의 링크를 모두 입력하세요')
+    }
+    if (storeUrl.trim() === storeUrlB.trim()) {
+      return setStatus('두 링크가 동일합니다. 서로 다른 상품을 입력하세요')
+    }
+    storeAbortRef.current?.abort()
+    const ac = new AbortController()
+    storeAbortRef.current = ac
+    setIsStoreLoading(true)
+    setStatus('두 상품 캡처 + 비교 글 생성 중... (시간이 좀 걸립니다)')
+    try {
+      await saveConfig()
+      const body: Record<string, unknown> = {
+        url_a: storeUrl,
+        url_b: storeUrlB,
+        provider,
+        use_visual: storeUseVisual,
+        use_ocr: storeUseOcr,
+        include_reviews: storeIncludeReviews,
+        success_mode: storeSuccessMode,
+      }
+      if (blogStyle) body.blog_style = blogStyle
+
+      const res = await fetch(`${apiBase}/store/compare`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ac.signal,
+      })
+      if (!res.ok) {
+        if (res.status === 409) {
+          setStatus('비교 글 생성을 취소했습니다.')
+          return
+        }
+        const txt = await res.text()
+        throw new Error(txt || `HTTP ${res.status}`)
+      }
+      const r = (await res.json()) as any
+      setStoreMd(r.content || '')
+      setStoreCompareItems(r.items || [])
+      // 단일 모드 위젯들 초기화 — 비교 결과만 보이게
+      setStoreMeta(null)
+      setStoreShots([])
+      setStatus('비교 글 생성 완료')
+    } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        setStatus('비교 글 생성을 취소했습니다.')
+      } else {
+        setStatus(`비교 글 생성 실패: ${e.message}`)
+      }
+    } finally {
+      storeAbortRef.current = null
+      setIsStoreLoading(false)
+    }
   }
 
   async function summarizeStore() {
@@ -368,7 +434,13 @@ function App() {
   }
 
   function startDraftFromStore() {
-    const title = (storeMeta?.title || '').trim() || '상품 소개'
+    let title = (storeMeta?.title || '').trim()
+    if (!title && storeCompareItems.length === 2) {
+      const ta = (storeCompareItems[0]?.meta?.title || '상품 A').trim()
+      const tb = (storeCompareItems[1]?.meta?.title || '상품 B').trim()
+      title = `${ta} vs ${tb} 비교`
+    }
+    if (!title) title = '상품 소개'
     setDraftTitle(title)
     setDraftText(storeMd || '')
     setDraftServerMediaPaths([])
@@ -757,19 +829,73 @@ function App() {
               {blogStyle ? (
                 <div className="inlineHint">분석된 블로그 스타일이 이 글 생성에 반영됩니다.</div>
               ) : null}
-              <div className="row">
+
+              <div className="modeSwitch" role="tablist" aria-label="상품 분석 모드">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!storeCompareMode}
+                  className={!storeCompareMode ? 'active' : ''}
+                  onClick={() => setStoreCompareMode(false)}
+                  disabled={isStoreLoading}
+                >
+                  단일 상품
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={storeCompareMode}
+                  className={storeCompareMode ? 'active' : ''}
+                  onClick={() => setStoreCompareMode(true)}
+                  disabled={isStoreLoading}
+                >
+                  두 상품 비교
+                </button>
+              </div>
+
+              {storeCompareMode && (
+                <p className="sectionLead">
+                  비교할 두 상품의 링크를 각각 입력하세요. 네이버 스마트스토어끼리 비교를 권장합니다.
+                </p>
+              )}
+
+              <div className="urlRow">
+                <span className="urlLabel">{storeCompareMode ? '상품 A' : 'URL'}</span>
                 <input
-                  placeholder="상품 URL (smartstore.naver.com / shopping.naver.com 등)"
+                  placeholder="smartstore.naver.com / shopping.naver.com 등"
                   value={storeUrl}
                   onChange={(e) => setStoreUrl(e.target.value)}
                 />
-                <button onClick={summarizeStore} disabled={isStoreLoading}>
-                  {isStoreLoading ? '생성중…' : '글 생성'}
-                </button>
-                <button onClick={resetNaverProfile} disabled={isStoreLoading} title="네이버 인증을 처음부터 다시 받기">
-                  네이버 인증 초기화
-                </button>
+                {storeCompareMode ? (
+                  <button onClick={resetNaverProfile} disabled={isStoreLoading} title="네이버 인증을 처음부터 다시 받기">
+                    네이버 인증 초기화
+                  </button>
+                ) : (
+                  <button onClick={summarizeStore} disabled={isStoreLoading}>
+                    {isStoreLoading ? '생성중…' : '글 생성'}
+                  </button>
+                )}
               </div>
+
+              {storeCompareMode ? (
+                <div className="urlRow">
+                  <span className="urlLabel b">상품 B</span>
+                  <input
+                    placeholder="smartstore.naver.com / shopping.naver.com 등"
+                    value={storeUrlB}
+                    onChange={(e) => setStoreUrlB(e.target.value)}
+                  />
+                  <button onClick={compareStores} disabled={isStoreLoading}>
+                    {isStoreLoading ? '비교중…' : '비교 글 생성'}
+                  </button>
+                </div>
+              ) : (
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button onClick={resetNaverProfile} disabled={isStoreLoading} title="네이버 인증을 처음부터 다시 받기">
+                    네이버 인증 초기화
+                  </button>
+                </div>
+              )}
 
               <div className="infoCard">
                 <div className="infoTitle">네이버 인증 안내 (한 번만 통과하면 끝)</div>
@@ -892,6 +1018,50 @@ function App() {
                 </>
               )}
 
+              {storeCompareItems.length === 2 && (
+                <>
+                  <h2>두 상품 비교 결과</h2>
+                  <p className="sectionLead">아래 카드는 추출된 메타와 캡처 미리보기입니다. 본문은 하단 「생성 결과」에서 확인하세요.</p>
+                  <div className="compareGrid">
+                    {storeCompareItems.map((it) => (
+                      <div className={`compareCard ${it.label.toLowerCase()}`} key={it.label}>
+                        <div className="cardHead">
+                          <span className="cardLabel">{it.label}</span>
+                          <span className="cardTitle" title={it.meta?.title || '상품명'}>
+                            {it.meta?.title || '상품명'}
+                          </span>
+                        </div>
+                        <div className="cardMeta">
+                          <span className="k">요약</span>
+                          <span className="v">{it.meta?.description || '-'}</span>
+                          <span className="k">브랜드</span>
+                          <span className="v">{it.meta?.brand || '-'}</span>
+                          <span className="k">가격</span>
+                          <span className="v">{it.meta?.price || '-'}</span>
+                        </div>
+                        {it.screenshots && it.screenshots.length > 0 && (
+                          <div className="cardThumbs">
+                            {it.screenshots.slice(0, 4).map((p, idx) => (
+                              <img
+                                key={p}
+                                src={`${apiBase}/uploads/${p}`}
+                                alt={p}
+                                onClick={() =>
+                                  openViewer(it.screenshots.map((x) => `${apiBase}/uploads/${x}`), idx)
+                                }
+                              />
+                            ))}
+                          </div>
+                        )}
+                        <a className="cardLink" href={it.url} target="_blank" rel="noreferrer noopener">
+                          {it.url}
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
               <h2>생성 결과(마크다운)</h2>
               <div className="row">
                 <button onClick={startDraftFromStore} disabled={!storeMd.trim()}>
@@ -900,7 +1070,7 @@ function App() {
                 <button
                   type="button"
                   onClick={clearStoreGenerationResult}
-                  disabled={!storeMd.trim() && storeShots.length === 0}
+                  disabled={!storeMd.trim() && storeShots.length === 0 && storeCompareItems.length === 0}
                 >
                   결과 지우기
                 </button>

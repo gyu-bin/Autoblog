@@ -434,6 +434,24 @@ class StoreSummarizePayload(BaseModel):
     blog_style: dict[str, Any] | None = None  # 웹에서 분석·보관한 스타일(요청 시 서버 설정보다 우선)
 
 
+class StoreComparePayload(BaseModel):
+    """두 상품 URL을 받아 비교 글을 생성합니다."""
+
+    url_a: str
+    url_b: str
+    provider: str | None = None
+    use_visual: bool | None = True
+    use_ocr: bool | None = False
+    include_reviews: bool | None = True
+    success_mode: bool | None = True
+    # 비교는 토큰/시간 폭증을 막기 위해 한 상품당 캡처 장수를 보수적으로 잡음
+    max_detail_shots: int | None = 60
+    max_review_shots: int | None = 30
+    # 비전 모델로 보낼 상품당 대표 스크린샷 개수(상한)
+    max_vision_shots_per_item: int | None = 3
+    blog_style: dict[str, Any] | None = None
+
+
 def _safe_filename(name: str) -> str:
     name = name.strip()
     name = re.sub(r"[^a-zA-Z0-9가-힣._-]+", "_", name)
@@ -1456,6 +1474,80 @@ def _build_review_hint(snippets: list[str]) -> str:
     return "\n".join(lines).strip()
 
 
+def _build_compare_hint(items: list[dict[str, Any]]) -> str:
+    """
+    items: [
+      {"label": "A", "url": str, "meta": dict, "ocr_text": str, "review_snippets": [str], "screenshot_names": [str]}
+      {"label": "B", ...}
+    ]
+    """
+    lines: list[str] = [
+        "아래 두 상품을 객관적으로 '비교'하는 한 편의 블로그 글을 작성하세요.",
+        "두 상품을 같은 기준으로 나열하고, 누구에게 어떤 상품이 더 잘 맞는지 결론까지 내주세요.",
+        "과장 광고는 피하고, 근거(추출된 정보·OCR·리뷰·이미지) 안에서만 말하세요.",
+        "모르는 항목은 '상세페이지에서 확인'으로 처리하고 임의로 만들어내지 마세요.",
+        "분량: 최소 1,800자. 비교표는 마크다운 표로 작성.",
+        "",
+    ]
+
+    for it in items:
+        label = it.get("label") or "?"
+        url = it.get("url") or ""
+        meta = it.get("meta") or {}
+        lines += [
+            f"=== 상품 {label} ===",
+            f"[링크] {url}",
+            "[추출된 정보]",
+            f"- 상품명: {meta.get('title','')}",
+            f"- 요약: {meta.get('description','')}",
+            f"- 브랜드: {meta.get('brand','')}",
+            f"- SKU: {meta.get('sku','')}",
+            f"- 가격(추정): {meta.get('price','')}",
+        ]
+        imgs = meta.get("images") or []
+        if imgs:
+            lines += ["- 대표 이미지(참고):"] + [f"  - {u}" for u in imgs[:5]]
+
+        shot_names = it.get("screenshot_names") or []
+        if shot_names:
+            lines += [
+                "[상세 스크린샷(아래 목록은 같은 메시지에 첨부된 이미지의 파일명)]",
+                *[f"- {n}" for n in shot_names],
+            ]
+
+        ocr_text = (it.get("ocr_text") or "").strip()
+        if ocr_text:
+            lines += ["[OCR 추출 텍스트]", ocr_text[:4000]]
+
+        reviews = it.get("review_snippets") or []
+        if reviews:
+            lines += ["[리뷰 발췌]"] + [f"- {s}" for s in reviews[:8]]
+
+        lines += [""]
+
+    lines += [
+        "[작성 포인트]",
+        "1) # 제목",
+        "2) ## 한 줄 결론(어떤 사람은 A, 어떤 사람은 B)",
+        "3) ## 두 상품 한눈에 비교(마크다운 표) — 가격·핵심 스펙·옵션·배송·평점/리뷰 요지·차별 포인트",
+        "4) ## 상품 A 장점/단점",
+        "5) ## 상품 B 장점/단점",
+        "6) ## 추천 대상별 매칭 — '이런 분은 A', '이런 분은 B', '둘 다 비슷한 경우'",
+        "7) ## 구매 전 체크 포인트(공통)",
+        "8) ## 마무리(자연스러운 구매 유도 + 두 링크 안내)",
+        "",
+        "[이미지 처리 규칙]",
+        "- 결과 글에는 실제 이미지/영상 태그를 넣지 마세요.",
+        "- 필요한 위치엔 [이미지 자리: 상품 A 디테일] / [이미지 자리: 상품 B 디테일] 같은 안내 문구만 넣으세요.",
+        "",
+        "[중요]",
+        "- 두 상품의 우열을 단정하지 말고, '용도/예산/취향'으로 나눠 매칭하세요.",
+        "- OCR/리뷰가 있으면 그 내용을 최우선 근거로 사용하세요.",
+        "- 가격·재고·혜택은 변동 가능하다는 한 줄을 자연스럽게 포함하세요.",
+    ]
+    return "\n".join(lines).strip()
+
+
 def _call_openai_vision_markdown(
     title: str,
     hint: str,
@@ -1909,6 +2001,192 @@ def store_summarize(payload: StoreSummarizePayload) -> dict[str, Any]:
                     "그다음 웹에서 «성공 모드»(브라우저 창이 뜨는 모드)로 다시 시도해 보세요."
                 ),
             )
+        raise HTTPException(status_code=500, detail=msg)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _capture_one_for_compare(
+    url: str,
+    label: str,
+    use_visual: bool,
+    use_ocr: bool,
+    include_reviews: bool,
+    success_mode: bool,
+    max_detail_shots: int,
+    max_review_shots: int,
+) -> dict[str, Any]:
+    """비교용으로 한 상품을 캡처·메타·OCR·리뷰까지 수집해서 표준화된 dict로 반환."""
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+
+    screenshots: list[str] = []
+    review_snippets: list[str] = []
+    html_from_pw = ""
+    page_title = ""
+    detail_paths: list[Path] = []
+    review_paths: list[Path] = []
+
+    if use_visual:
+        run_id = f"compare_{label}_{int(time.time())}"
+        out_dir = UPLOAD_DIR / "store" / run_id
+        cap = _capture_store_detail_and_reviews(
+            url,
+            out_dir=out_dir,
+            capture_reviews=include_reviews,
+            success_mode=success_mode,
+            max_detail_shots=max_detail_shots,
+            max_review_shots=max_review_shots,
+            cancel_event=_store_capture_cancel,
+        )
+        detail_paths = cap.get("detail_shots") or []
+        review_paths = cap.get("review_shots") or []
+        review_snippets = cap.get("review_snippets") or []
+        screenshots = [f"store/{run_id}/detail/{p.name}" for p in detail_paths] + [
+            f"store/{run_id}/review/{p.name}" for p in review_paths
+        ]
+        html_from_pw = (cap.get("html") or "").strip()
+        page_title = (cap.get("page_title") or "").strip()
+
+    if html_from_pw:
+        meta = _extract_meta(html_from_pw)
+    else:
+        try:
+            html = _fetch_with_backoff(url, headers=headers, timeout=12, max_attempts=5)
+        except requests.RequestException:
+            html = _fetch_via_allorigins(url, headers=headers, timeout=20)
+        meta = _extract_meta(html)
+    if page_title and not (meta.get("title") or "").strip():
+        meta["title"] = page_title
+
+    ocr_text = ""
+    shot_full_paths: list[Path] = []
+    if use_visual and screenshots:
+        shot_full_paths = [UPLOAD_DIR / s for s in screenshots]
+        if use_ocr:
+            ocr_text = _ocr_screenshots(shot_full_paths, limit_chars=4000)
+
+    return {
+        "label": label,
+        "url": url,
+        "meta": meta,
+        "screenshots": screenshots,
+        "shot_full_paths": shot_full_paths,
+        "detail_shot_paths": detail_paths,
+        "review_snippets": review_snippets,
+        "ocr_text": ocr_text,
+    }
+
+
+def _select_vision_shots(item: dict[str, Any], max_n: int) -> list[Path]:
+    """비전 호출용 상품별 대표 스크린샷을 골라줍니다 (상세 위주, 균등 분포)."""
+    if max_n <= 0:
+        return []
+    detail_paths: list[Path] = item.get("detail_shot_paths") or []
+    full_paths: list[Path] = item.get("shot_full_paths") or []
+    pool = detail_paths if detail_paths else full_paths
+    if not pool:
+        return []
+    if len(pool) <= max_n:
+        return pool
+    step = len(pool) / float(max_n)
+    return [pool[int(i * step)] for i in range(max_n)]
+
+
+@app.post("/store/compare")
+def store_compare(payload: StoreComparePayload) -> dict[str, Any]:
+    """두 상품 URL을 받아 비교 글을 생성합니다."""
+    url_a = _normalize_url((payload.url_a or "").strip())
+    url_b = _normalize_url((payload.url_b or "").strip())
+    if not url_a.startswith("http") or not url_b.startswith("http"):
+        raise HTTPException(status_code=400, detail="url_a와 url_b 모두 올바른 URL이어야 합니다.")
+    if url_a == url_b:
+        raise HTTPException(status_code=400, detail="두 URL이 동일합니다. 서로 다른 상품을 입력하세요.")
+
+    _store_capture_cancel.clear()
+
+    use_visual = bool(payload.use_visual)
+    use_ocr = bool(payload.use_ocr)
+    include_reviews = bool(payload.include_reviews)
+    success_mode = bool(payload.success_mode)
+    max_detail = int(payload.max_detail_shots or 60)
+    max_review = int(payload.max_review_shots or 30)
+    max_vis_per = int(payload.max_vision_shots_per_item or 3)
+
+    try:
+        item_a = _capture_one_for_compare(
+            url_a, "A", use_visual, use_ocr, include_reviews, success_mode, max_detail, max_review
+        )
+        if _store_capture_cancel.is_set():
+            raise StoreCaptureCancelled()
+        item_b = _capture_one_for_compare(
+            url_b, "B", use_visual, use_ocr, include_reviews, success_mode, max_detail, max_review
+        )
+        if _store_capture_cancel.is_set():
+            raise StoreCaptureCancelled()
+
+        # 비교 hint: 양 상품의 메타·OCR·리뷰·스크린샷 파일명을 한 데 묶음
+        hint_items = [
+            {
+                "label": it["label"],
+                "url": it["url"],
+                "meta": it["meta"],
+                "ocr_text": it["ocr_text"],
+                "review_snippets": it["review_snippets"],
+                "screenshot_names": [Path(s).name for s in it["screenshots"]][:max_vis_per],
+            }
+            for it in (item_a, item_b)
+        ]
+        hint = _build_compare_hint(hint_items)
+
+        title_a = (item_a["meta"].get("title") or "상품 A").strip()
+        title_b = (item_b["meta"].get("title") or "상품 B").strip()
+        title = f"{title_a} vs {title_b} 비교"
+
+        provider = (payload.provider or config.data.get("ai_provider") or "openai").strip().lower()
+        eff_style = _effective_blog_style(payload.blog_style)
+
+        vision_shots: list[Path] = []
+        if use_visual:
+            vision_shots = _select_vision_shots(item_a, max_vis_per) + _select_vision_shots(item_b, max_vis_per)
+
+        if use_visual and provider == "openai" and vision_shots:
+            content = _call_openai_vision_markdown(
+                title=title, hint=hint, image_paths=vision_shots, style_info=eff_style or None
+            )
+        else:
+            content = generate_post(
+                title=title,
+                hint=hint,
+                style_info=eff_style,
+                provider=payload.provider,
+            )
+
+        log(f"store_compare ok url_a={url_a} url_b={url_b}", level="INFO")
+        return {
+            "ok": True,
+            "title": title,
+            "content": content,
+            "items": [
+                {"label": it["label"], "url": it["url"], "meta": it["meta"], "screenshots": it["screenshots"]}
+                for it in (item_a, item_b)
+            ],
+        }
+    except StoreCaptureCancelled:
+        log("store_compare 사용자 취소", level="WARNING")
+        raise HTTPException(status_code=409, detail="cancelled")
+    except (APIKeyError, ProviderNotSupportedError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except BlogGenerationError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"상품 페이지 가져오기 실패: {e}")
+    except RuntimeError as e:
+        msg = str(e)
+        if "coupang access denied" in msg.lower() or "akamai" in msg.lower():
+            raise HTTPException(status_code=503, detail=msg)
         raise HTTPException(status_code=500, detail=msg)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
